@@ -1,0 +1,224 @@
+import Constant, {
+  WORKFLOW_VERSION_CONFLICT,
+} from '@/constants/codes.constants';
+import { SaveStatusEnum } from '@/models/workflowV3';
+import service from '@/services/workflow';
+import { FoldFormIdEnum } from '@/types/enums/node';
+import { ChildNode, GraphContainerRef } from '@/types/interfaces/graph';
+import { workflowLogger } from '@/utils/logger';
+import { Modal } from 'antd';
+import { debounce } from 'lodash';
+import { MutableRefObject, useCallback, useMemo, useRef } from 'react';
+import { useModel } from 'umi';
+import { workflowProxy } from '../services/workflowProxyV3';
+import { workflowSaveService } from '../services/WorkflowSaveService';
+
+interface UseWorkflowPersistenceProps {
+  graphRef: MutableRefObject<GraphContainerRef | null>;
+  graphInstanceRef?: MutableRefObject<any | null>; // Fallback ref for unmount
+  changeUpdateTime: () => void;
+  getReference: (id: number) => Promise<boolean>;
+  setFoldWrapItem?: (data: ChildNode) => void;
+}
+
+export const useWorkflowPersistence = ({
+  graphRef,
+  graphInstanceRef,
+  changeUpdateTime,
+  getReference,
+  setFoldWrapItem,
+}: UseWorkflowPersistenceProps) => {
+  const { getWorkflow, setSaveStatus, setLastSaveTime, setSaveError } =
+    useModel('workflowV3');
+
+  // 用于防止重复弹出版本冲突弹窗
+  const isVersionConflictModalVisibleRef = useRef(false);
+
+  // V3: 全量保存工作流配置
+  // @param forceCommit 是否强制提交（忽略版本冲突）
+  const saveFullWorkflow = useCallback(
+    async (forceCommit = false, onSuccess?: () => void): Promise<boolean> => {
+      try {
+        const graph =
+          graphRef.current?.getGraphRef?.() || graphInstanceRef?.current;
+        if (!graph) {
+          workflowLogger.error('画布未初始化');
+          return false;
+        }
+
+        // 使用新保存服务从画布构建数据（单一数据源）
+        let payload = workflowSaveService.buildPayload(graph);
+
+        // 如果画布数据无效（页面离开时画布已清除），回退到使用 workflowProxy 的数据
+        if (!payload) {
+          workflowLogger.warn('画布数据无效，尝试使用 workflowProxy 数据');
+          payload = workflowProxy.buildFullConfig();
+          if (!payload) {
+            workflowLogger.error('构建保存数据失败，无可用数据源');
+            return false;
+          }
+          workflowLogger.log('使用 workflowProxy 数据保存');
+        } else {
+          workflowLogger.log(
+            '使用单一数据源保存, 节点数:',
+            payload.nodes.length,
+          );
+        }
+
+        // 标记保存中状态
+        setSaveStatus(SaveStatusEnum.Saving);
+
+        // 构建保存请求参数，版本信息放入 workflowConfig
+        const saveParams = {
+          workflowConfig: {
+            ...payload,
+            editVersion: workflowSaveService.getEditVersion(),
+            forceCommit: forceCommit ? (1 as const) : (0 as const),
+          },
+        };
+
+        const _res = await service.saveWorkflow(saveParams);
+
+        if (_res.code === Constant.success) {
+          // 保存成功，更新版本号（data 直接是版本号）
+          if (_res.data !== null && _res.data !== undefined) {
+            workflowSaveService.setEditVersion(_res.data);
+            workflowLogger.log('版本号已更新:', _res.data);
+          }
+          workflowSaveService.clearDirty();
+          workflowProxy.clearPendingUpdates();
+          changeUpdateTime();
+          // 更新保存状态为成功
+          setSaveStatus(SaveStatusEnum.Saved);
+          setLastSaveTime(new Date());
+          setSaveError(null);
+          workflowLogger.log('保存成功 ✓');
+          if (onSuccess) {
+            onSuccess();
+          }
+          return true;
+        } else if (_res.code === WORKFLOW_VERSION_CONFLICT) {
+          // 版本冲突，弹窗询问用户是否强制覆盖
+          workflowLogger.warn('版本冲突，工作流已被其他窗口修改');
+          setSaveStatus(SaveStatusEnum.Failed);
+          setSaveError('版本冲突');
+
+          // 防止重复弹出版本冲突弹窗
+          if (!isVersionConflictModalVisibleRef.current) {
+            isVersionConflictModalVisibleRef.current = true;
+            Modal.confirm({
+              title: '版本冲突',
+              content: '工作流已在其他窗口修改，是否强制覆盖？',
+              okText: '强制覆盖',
+              cancelText: '取消',
+              onOk: () => {
+                // 用户确认强制覆盖
+                isVersionConflictModalVisibleRef.current = false;
+                saveFullWorkflow(true, onSuccess);
+              },
+              onCancel: () => {
+                isVersionConflictModalVisibleRef.current = false;
+              },
+            });
+          }
+          return false;
+        } else {
+          workflowLogger.error('工作流保存失败:', _res.message);
+          // 更新保存状态为失败
+          setSaveStatus(SaveStatusEnum.Failed);
+          setSaveError(_res.message || '保存失败');
+          return false;
+        }
+      } catch (error) {
+        console.error('[V3] 工作流保存异常:', error);
+        // 更新保存状态为失败
+        setSaveStatus(SaveStatusEnum.Failed);
+        setSaveError(
+          error instanceof Error ? error.message : '网络异常，保存失败',
+        );
+        return false;
+      }
+    },
+    [
+      changeUpdateTime,
+      graphRef,
+      graphInstanceRef,
+      setSaveStatus,
+      setLastSaveTime,
+      setSaveError,
+    ],
+  );
+
+  // V3: 防抖保存（自动保存用）
+  const debouncedSaveFullWorkflow = useMemo(
+    () =>
+      debounce(async () => {
+        // 使用新保存服务检查脏数据，同时兼容旧代理层
+        if (
+          workflowSaveService.hasPendingChanges() ||
+          workflowProxy.hasPendingChanges()
+        ) {
+          await saveFullWorkflow();
+        }
+      }, 1500), // 1.5秒防抖
+    [saveFullWorkflow],
+  );
+
+  // 自动保存节点配置
+  const autoSaveNodeConfig = useCallback(
+    async (
+      updateFormConfig: ChildNode,
+      setCurrentFoldWrapItem?: (data: ChildNode) => void,
+    ): Promise<boolean> => {
+      if (updateFormConfig.id === FoldFormIdEnum.empty) return false;
+
+      const params = JSON.parse(JSON.stringify(updateFormConfig));
+      graphRef.current?.graphUpdateNode(String(params.id), params);
+
+      // V3: 使用代理层更新数据，不调用后端接口
+      const proxyResult = workflowProxy.updateNode(params);
+
+      if (proxyResult.success) {
+        // 标记为有未保存的更改
+        setSaveStatus(SaveStatusEnum.Unsaved);
+
+        // 如果是修改节点的参数，那么就要更新当前节点的参数
+        const drawerForm = getWorkflow('drawerForm');
+        if (updateFormConfig.id === drawerForm?.id) {
+          if (setCurrentFoldWrapItem) {
+            setCurrentFoldWrapItem(params);
+          } else if (setFoldWrapItem) {
+            setFoldWrapItem(params);
+          }
+        }
+
+        // 更新当前节点的上级参数（使用前端计算）
+        if (drawerForm?.id) {
+          await getReference(drawerForm.id);
+        }
+        changeUpdateTime();
+        // V3: 触发防抖全量保存
+        debouncedSaveFullWorkflow();
+        return true;
+      }
+
+      console.error('[V3] 节点配置自动保存失败:', proxyResult.message);
+      return false;
+    },
+    [
+      getReference,
+      changeUpdateTime,
+      debouncedSaveFullWorkflow,
+      getWorkflow,
+      graphRef,
+      setFoldWrapItem,
+      setSaveStatus,
+    ],
+  );
+
+  return {
+    saveFullWorkflow,
+    debouncedSaveFullWorkflow,
+    autoSaveNodeConfig,
+  };
+};
